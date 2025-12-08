@@ -18,6 +18,7 @@ extern CGEventRef OpenKeyCallback(CGEventTapProxy proxy,
 extern NSString* ConvertUtil(NSString* str);
 
 @interface OpenKeyManager ()
++(void)startEventTapRunLoop;
 
 @end
 
@@ -29,6 +30,8 @@ static BOOL _isInited = NO;
 static CFMachPortRef      eventTap;
 static CGEventMask        eventMask;
 static CFRunLoopSourceRef runLoopSource;
+static CFRunLoopRef       eventTapRunLoop;
+static NSThread          *eventTapThread;
 
 +(BOOL)isInited {
     return _isInited;
@@ -42,13 +45,13 @@ static CFRunLoopSourceRef runLoopSource;
     OpenKeyInit();
     
     // Create an event tap. We are interested in key presses.
-    eventMask = ((1 << kCGEventKeyDown) |
-                 (1 << kCGEventKeyUp) |
-                 (1 << kCGEventFlagsChanged) |
-                 (1 << kCGEventLeftMouseDown) |
-                 (1 << kCGEventRightMouseDown) |
-                 (1 << kCGEventLeftMouseDragged) |
-                 (1 << kCGEventRightMouseDragged));
+    eventMask = (CGEventMaskBit(kCGEventKeyDown) |
+                 CGEventMaskBit(kCGEventKeyUp) |
+                 CGEventMaskBit(kCGEventFlagsChanged) |
+                 CGEventMaskBit(kCGEventLeftMouseDown) |
+                 CGEventMaskBit(kCGEventRightMouseDown) |
+                 CGEventMaskBit(kCGEventLeftMouseDragged) |
+                 CGEventMaskBit(kCGEventRightMouseDragged));
     
     eventTap = CGEventTapCreate(kCGSessionEventTap,
                                 kCGHeadInsertEventTap,
@@ -58,43 +61,61 @@ static CFRunLoopSourceRef runLoopSource;
                                 NULL);
     
     if (!eventTap) {
-        
         fprintf(stderr, "failed to create event tap\n");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showMessage:nil
+                      message:@"OpenKey không thể tạo event tap"
+                       subMsg:@"Hãy cấp quyền Accessibility và Input Monitoring cho OpenKey trong System Settings -> Privacy & Security."];
+        });
         return NO;
     }
     
     _isInited = YES;
     
-    // Create a run loop source.
-    runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
-    
-    // Add to the current run loop.
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopCommonModes);
-    
-    // Enable the event tap.
-    CGEventTapEnable(eventTap, true);
-    
-    // Set it all running.
-    CFRunLoopRun();
+    eventTapThread = [[NSThread alloc] initWithTarget:self selector:@selector(startEventTapRunLoop) object:nil];
+    [eventTapThread setName:@"org.openkey.eventtap"];
+    [eventTapThread start];
     
     return YES;
 }
 
++(void)startEventTapRunLoop {
+    @autoreleasepool {
+        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
+        eventTapRunLoop = CFRunLoopGetCurrent();
+        CFRunLoopAddSource(eventTapRunLoop, runLoopSource, kCFRunLoopCommonModes);
+        
+        CGEventTapEnable(eventTap, true);
+        CFRunLoopRun();
+        
+        if (runLoopSource) {
+            CFRunLoopRemoveSource(eventTapRunLoop, runLoopSource, kCFRunLoopCommonModes);
+            CFRelease(runLoopSource);
+            runLoopSource = nil;
+        }
+        if (eventTap) {
+            CFMachPortInvalidate(eventTap);
+            CFRelease(eventTap);
+            eventTap = nil;
+        }
+        eventTapRunLoop = NULL;
+    }
+}
+
 +(BOOL)stopEventTap {
     if (_isInited) { //release all object
-        CFRunLoopStop(CFRunLoopGetCurrent());
-        
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, kCFRunLoopDefaultMode);
-        CFRelease(runLoopSource);
-        runLoopSource = nil;
-        
-        CFMachPortInvalidate(eventTap);
-        CFRelease(eventTap);
-        eventTap = nil;
-        
+        if (eventTapRunLoop != NULL) {
+            CFRunLoopStop(eventTapRunLoop);
+        }
         _isInited = false;
     }
     return YES;
+}
+
++(void)ensureEventTapEnabled {
+    if (eventTap != nil) {
+        CGEventTapEnable(eventTap, true);
+    }
 }
 
 +(NSArray*)getTableCodes {
